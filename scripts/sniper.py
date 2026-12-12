@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Un unico intento de lanzamiento para vps-laboratorio (VM.Standard.A1.Flex).
+A single launch attempt for vps-laboratorio (VM.Standard.A1.Flex).
 
-Pensado para GitHub Actions:
-  - Una sola llamada de creacion por ejecucion (el ritmo lo marca el workflow).
-  - Sin reintentos internos del SDK (NoneRetryStrategy): un "Out of host
-    capacity" o un 429 vuelven de inmediato y el workflow decide que hacer.
-  - Rota el AD segun el numero de ejecucion, siempre con 2 OCPU / 12 GB.
-  - Si ya existe la instancia, no lanza otra y avisa al workflow.
+Designed for GitHub Actions:
+  - One creation call per run (the workflow sets the pace).
+  - No internal SDK retries (NoneRetryStrategy): an "Out of host capacity"
+    or a 429 returns immediately and the workflow decides what to do.
+  - Rotates the AD by run number, always with 2 OCPU / 12 GB.
+  - If the instance already exists, it does not launch another and notifies
+    the workflow.
 
-Marcadores que imprime (los usa el workflow con grep):
-  INSTANCE_EXISTS  ya hay una instancia con ese nombre
-  SIN_CAPACIDAD    OCI no tiene hueco libre en ese AD (500 InternalError)
-  RATE_LIMITED     429 TooManyRequests (throttling de OCI, no es un fallo)
-  TRANSIENT        5xx o error de red: se puede reintentar mas tarde
-  ACEPTADA         instancia creada
+Markers printed (the workflow greps for them; keep these in Spanish):
+  INSTANCE_EXISTS  an instance with that name already exists
+  SIN_CAPACIDAD    OCI has no free slot in that AD (500 InternalError)
+  RATE_LIMITED     429 TooManyRequests (OCI throttling, not a failure)
+  TRANSIENT        5xx or network error: can retry later
+  ACEPTADA         instance created
 """
 
 import base64
@@ -26,14 +27,14 @@ import sys
 import oci
 
 TENANCY = os.environ["OCI_TENANCY_OCID"]
-# Si la VCN esta en un compartimento hijo, definir OCI_COMPARTMENT_OCID.
+# If the VCN is in a child compartment, define OCI_COMPARTMENT_OCID.
 COMPARTMENT = os.environ.get("OCI_COMPARTMENT_OCID", TENANCY)
-REGION = os.environ.get("OCI_REGION", "us-phoenix-1")
+REGION = os.environ.get("OCI_REGION", "eu-frankfurt-1")
 SUBNET = os.environ["OCI_SUBNET_OCID"]
 IMAGE = os.environ["OCI_IMAGE_OCID"]
 ADS = [a.strip() for a in os.environ["OCI_ADS"].split(",") if a.strip()]
 NAME = os.environ.get("INSTANCE_NAME", "vps-laboratorio")
-# Unico plan permitido: 2 OCPU / 12 GB ( memoria fija de 6 GB por OCPU ).
+# Only allowed plan: 2 OCPU / 12 GB (fixed 6 GB of memory per OCPU).
 SHAPES = [
     tuple(float(v) for v in item.split(":"))
     for item in os.environ.get("OCI_SHAPES", "2:12").split(",") if item.strip()
@@ -78,7 +79,7 @@ def request_id(exc):
 
 
 def log_service_error(exc):
-    """Deja en el log el error tal cual lo manda OCI (para poder diagnosticar)."""
+    """Print the OCI error verbatim (to help diagnose)."""
     print(
         "ERROR_OCI status=%s code=%s opc-request-id=%s message=%s"
         % (exc.status, exc.code, request_id(exc), exc.message)
@@ -102,8 +103,8 @@ def main():
     with open("infra/cloud-init.yaml", "rb") as fh:
         user_data = base64.b64encode(fh.read()).decode("ascii")
 
-    # Sin reintentos propios del SDK: el ritmo y el backoff los controla el
-    # workflow, que ve cada respuesta y puede parar el ciclo entero.
+    # No SDK retries: the workflow controls pacing and backoff, sees every
+    # response, and can stop the whole cycle.
     compute = oci.core.ComputeClient(cfg, retry_strategy=oci.retry.NoneRetryStrategy())
 
     try:
@@ -114,16 +115,16 @@ def main():
         log_service_error(exc)
         if exc.status == 429 or "toomanyrequests" in (exc.code or "").lower():
             print("RATE_LIMITED list status=429")
-            summary("Rate limit (429) al listar instancias. Siguiente ciclo.")
+            summary("Rate limit (429) while listing instances. Next cycle.")
             return 0
         if exc.status >= 500:
             print("TRANSIENT list status=%s" % exc.status)
-            summary("OCI devolvio %s al listar instancias. Siguiente ciclo." % exc.status)
+            summary("OCI returned %s while listing instances. Next cycle." % exc.status)
             return 0
-        return fail("No pude listar instancias: %s %s" % (exc.status, exc.message))
+        return fail("Could not list instances: %s %s" % (exc.status, exc.message))
     except oci.exceptions.RequestException as exc:
-        print("TRANSIENT red: %s" % exc)
-        summary("Error de red hablando con OCI. Siguiente ciclo.")
+        print("TRANSIENT network: %s" % exc)
+        summary("Network error talking to OCI. Next cycle.")
         return 0
 
     alive = [
@@ -132,17 +133,17 @@ def main():
     ]
     if alive:
         inst = alive[0]
-        print("INSTANCE_EXISTS %s estado=%s" % (inst.id, inst.lifecycle_state))
+        print("INSTANCE_EXISTS %s state=%s" % (inst.id, inst.lifecycle_state))
         summary(
-            "Ya existe `%s`: `%s` en estado **%s**. No se lanza otra."
+            "`%s` already exists: `%s` in state **%s**. Not launching another."
             % (NAME, inst.id, inst.lifecycle_state)
         )
-        # Evita que el workflow siga encadenando ejecuciones infinitamente.
+        # Prevent the workflow from chaining endless runs.
         output("exists", "true")
         return 0
 
     run_number = int(os.environ.get("GITHUB_RUN_NUMBER", "0"))
-    # Ciclo: primero las combinaciones grandes en los 3 AD, luego las pequenas.
+    # Cycle: large combinations in the 3 ADs first, then smaller ones.
     slot = run_number % (len(ADS) * len(SHAPES))
     ad = ADS[slot % len(ADS)]
     selected_ocpus, selected_memory = SHAPES[slot // len(ADS)]
@@ -167,7 +168,7 @@ def main():
         metadata={"ssh_authorized_keys": ssh_key, "user_data": user_data},
     )
 
-    print("INTENTO ad=%s ocpus=%s mem=%s run=%s"
+    print("ATTEMPT ad=%s ocpus=%s mem=%s run=%s"
           % (ad, selected_ocpus, selected_memory, run_number))
     try:
         instance = compute.launch_instance(details).data
@@ -176,34 +177,34 @@ def main():
         low = ("%s %s" % (exc.code or "", exc.message or "")).lower()
         if "out of host capacity" in low or "outofhostcapacity" in low:
             print("SIN_CAPACIDAD %s" % ad)
-            summary("Sin capacidad en `%s` con %s OCPU / %s GB (run %s). Siguiente ciclo."
+            summary("No capacity in `%s` with %s OCPU / %s GB (run %s). Next cycle."
                     % (ad, selected_ocpus, selected_memory, run_number))
             return 0
         if exc.status == 429 or "toomanyrequests" in low:
             print("RATE_LIMITED %s status=429" % ad)
-            summary("Rate limit (429) en `%s`. Siguiente ciclo con mas espera." % ad)
+            summary("Rate limit (429) in `%s`. Next cycle with more delay." % ad)
             return 0
         if exc.status >= 500:
             print("TRANSIENT %s status=%s" % (ad, exc.status))
-            summary("OCI devolvio %s en `%s`. Siguiente ciclo." % (exc.status, ad))
+            summary("OCI returned %s in `%s`. Next cycle." % (exc.status, ad))
             return 0
         if "limitexceeded" in low or "quota" in low:
-            return fail("Limite de cuota: " + str(exc.message))
-        return fail("Fallo el lanzamiento: %s %s %s"
+            return fail("Quota limit: " + str(exc.message))
+        return fail("Launch failed: %s %s %s"
                     % (exc.status, exc.code, exc.message))
     except oci.exceptions.RequestException as exc:
-        print("TRANSIENT red: %s" % exc)
-        summary("Error de red hablando con OCI. Siguiente ciclo.")
+        print("TRANSIENT network: %s" % exc)
+        summary("Network error talking to OCI. Next cycle.")
         return 0
 
-    # OCI puede redondear la memoria en Always Free; guardamos lo que se creo.
+    # OCI may round memory in Always Free; we store what was actually created.
     shape_cfg = instance.shape_config
     actual_ocpus = float(getattr(shape_cfg, "ocpus", selected_ocpus))
     actual_memory = float(getattr(shape_cfg, "memory_in_gbs", selected_memory))
-    print("ACEPTADA %s estado=%s forma=%s OCPU / %s GB"
+    print("ACEPTADA %s state=%s shape=%s OCPU / %s GB"
           % (instance.id, instance.lifecycle_state, actual_ocpus, actual_memory))
     summary(
-        "**Instancia creada:** `%s` en `%s`. Esperando estado RUNNING..."
+        "**Instance created:** `%s` in `%s`. Waiting for RUNNING..."
         % (instance.id, ad)
     )
 
@@ -219,7 +220,7 @@ def main():
         )
     except oci.exceptions.MaximumWaitTimeExceeded:
         summary(
-            "La instancia `%s` no llego a RUNNING en 7 minutos. Revisar la consola."
+            "Instance `%s` did not reach RUNNING within 7 minutes. Check the console."
             % instance.id
         )
         return 0
@@ -248,7 +249,7 @@ def main():
     with open("instance.json", "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=2, ensure_ascii=False)
 
-    print("LISTA " + json.dumps(result, ensure_ascii=False))
+    print("READY " + json.dumps(result, ensure_ascii=False))
     output("created", "true")
     output("instance_id", instance.id)
     output("public_ip", public_ip or "")
@@ -256,15 +257,15 @@ def main():
     summary(
         "\n".join(
             [
-                "### Instancia creada",
+                "### Instance created",
                 "",
                 "- **OCID:** `%s`" % instance.id,
                 "- **AD:** `%s`" % ad,
-                "- **Forma:** `VM.Standard.A1.Flex` con %s OCPU / %s GB" % (actual_ocpus, actual_memory),
-                "- **IP publica:** `%s`" % public_ip,
-                "- **IP privada:** `%s`" % private_ip,
+                "- **Shape:** `VM.Standard.A1.Flex` with %s OCPU / %s GB" % (actual_ocpus, actual_memory),
+                "- **Public IP:** `%s`" % public_ip,
+                "- **Private IP:** `%s`" % private_ip,
                 "",
-                "Importar a Terraform desde el PC:",
+                "Import into Terraform from your PC:",
                 "",
                 "```powershell",
                 "terraform import oci_core_instance.vps_laboratorio %s" % instance.id,
