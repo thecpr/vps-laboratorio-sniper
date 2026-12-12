@@ -1,6 +1,6 @@
 #cloud-config
 # ---------------------------------------------------------------------------
-# cloud-init para vps-laboratorio (Ubuntu Server 24.04 ARM64)
+# cloud-init for vps-laboratorio (Ubuntu Server 24.04 ARM64)
 # ---------------------------------------------------------------------------
 
 hostname: vps-laboratorio
@@ -45,7 +45,7 @@ write_files:
     owner: root:root
     permissions: "0644"
     content: |
-      # Endurecimiento SSH - vps-laboratorio
+      # SSH hardening - vps-laboratorio
       PubkeyAuthentication yes
       PasswordAuthentication no
       KbdInteractiveAuthentication no
@@ -66,27 +66,27 @@ write_files:
       ignoreip = 127.0.0.1/8 ::1
 
 runcmd:
-  # Zona horaria
+  # Time zone
   - [timedatectl, set-timezone, America/Bogota]
 
-  # Firewall: permitir SSH ANTES de habilitar UFW
+  # Firewall: allow SSH BEFORE enabling UFW
   - [ufw, default, deny, incoming]
   - [ufw, default, allow, outgoing]
-  - [ufw, allow, "22/tcp", comment, "SSH administrado"]
+  - [ufw, allow, "22/tcp", comment, "Managed SSH"]
   - [ufw, --force, enable]
 
-  # Servicios de seguridad y hora
+  # Security and time services
   - [systemctl, enable, --now, fail2ban]
   - [systemctl, enable, --now, chrony]
 
-  # Validar y recargar SSH (la clave ya fue inyectada por OCI)
+  # Validate and reload SSH (the key was already injected by OCI)
   - [sshd, -t]
   - [systemctl, reload, ssh]
 
-  # Evidencia para validación posterior
+  # Evidence for later validation
   - [bash, -lc, "ufw status verbose > /var/log/ufw-status.txt 2>&1"]
   - [bash, -lc, "systemctl is-active fail2ban > /var/log/fail2ban-status.txt 2>&1"]
   - [bash, -lc, "systemctl is-active chrony >> /var/log/fail2ban-status.txt 2>&1"]
   - [bash, -lc, "uname -m > /var/log/vps-hw.txt; nproc >> /var/log/vps-hw.txt; free -h >> /var/log/vps-hw.txt"]
 
-final_message: "vps-laboratorio lista. cloud-init finalizado tras $UPTIME segundos."
+final_message: "vps-laboratorio is ready. cloud-init finished after $UPTIME seconds."
