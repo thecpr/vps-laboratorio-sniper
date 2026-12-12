@@ -1,28 +1,28 @@
 name: sniper-a1
 
-# Un solo objetivo: crear vps-laboratorio (VM.Standard.A1.Flex, 2 OCPU / 12 GB)
-# mientras haya capacidad en us-phoenix-1.
+# Single target: create vps-laboratorio (VM.Standard.A1.Flex, 2 OCPU / 12 GB)
+# whenever capacity is available in eu-frankfurt-1.
 #
-# Dos vias de disparo, con el mismo trabajo:
-#   - workflow_dispatch: cada ejecucion hace OCI_ATTEMPTS intentos y, si no hay
-#     suerte, encadena la siguiente tras el enfriamiento.
-#   - schedule (cada 15 min): red de seguridad. Tambien encadena, para que un
-#     fallo de infraestructura no deje el sniper parado.
-# `concurrency` garantiza que nunca haya dos intentos a la vez.
+# Two trigger paths, same job:
+#   - workflow_dispatch: each run makes OCI_ATTEMPTS attempts and, if it fails,
+#     chains the next run after a cooldown.
+#   - schedule (every 15 min): safety net. Also chains, so an infrastructure
+#     hiccup cannot leave the sniper idle.
+# `concurrency` guarantees there is never more than one attempt at a time.
 #
-# Ritmo: OCI solo acepta ~3 LaunchInstance por ventana de ~5 min; el cuarto
-# devuelve 429 TooManyRequests. Por eso cada ciclo hace 3 intentos (uno por AD)
-# sin rafagas y espera ~5 min antes del siguiente ciclo: asi no se gasta ni una
-# peticion en un 429 ni se alarga la penalizacion de OCI.
+# Pacing: OCI only accepts ~3 LaunchInstance calls per ~5-minute window; the
+# fourth returns 429 TooManyRequests. That is why each cycle makes 3 attempts
+# (one per AD) with no bursts, and waits ~5 min before the next cycle, so not
+# a single request is wasted on a 429 and OCI's penalty period is not extended.
 
 on:
   schedule:
-    # Minutos 2, 17, 32 y 47 para evitar los minutos congestionados de GitHub.
+    # Minutes 2, 17, 32 and 47 to avoid GitHub's congested minutes.
     - cron: "2,17,32,47 * * * *"
   workflow_dispatch:
     inputs:
       test:
-        description: "Prueba: encadenar la siguiente ejecucion en 20 s"
+        description: "Test: chain the next run in 20 s"
         type: boolean
         required: false
         default: false
@@ -49,13 +49,13 @@ jobs:
     timeout-minutes: 25
 
     env:
-      OCI_REGION: us-phoenix-1
-      OCI_SUBNET_OCID: ocid1.subnet.oc1.phx.aaaaaaaanygintn7e3gww6cpkvy5hfhudob4nxzdu5ykgqfk6iz7vhyqakza
-      OCI_IMAGE_OCID: ocid1.image.oc1.phx.aaaaaaaazaq7x2lteh65i4y7mrffrx5j6njzukbzrqkpijhcngv7xaqsu3oq
-      OCI_ADS: "BnEk:PHX-AD-1,BnEk:PHX-AD-2,BnEk:PHX-AD-3"
+      OCI_REGION: eu-frankfurt-1
+      OCI_SUBNET_OCID: ocid1.subnet.oc1.eu-frankfurt-1.aaaaaaaa5aem2a6xtx4khanzjxk44r6w73nhb4gnvfgaxsuquxo35empfawq
+      OCI_IMAGE_OCID: ocid1.image.oc1.eu-frankfurt-1.aaaaaaaast7orcavt5xwy6jkkebtl4o2il34umu5gomppawzlabv6ejgom7a
+      OCI_ADS: "KVKo:EU-FRANKFURT-1-AD-1,KVKo:EU-FRANKFURT-1-AD-2,KVKo:EU-FRANKFURT-1-AD-3"
       INSTANCE_NAME: vps-laboratorio
-      # Solo la forma acordada: 2 OCPU / 12 GB en los 3 ADs. No se usa 1/6:
-      # agrandarla despues no esta garantizado (el resize tambien pide capacidad).
+      # Only the agreed shape: 2 OCPU / 12 GB across the 3 ADs. 1/6 is not used:
+      # growing later is not guaranteed (resize also needs capacity).
       OCI_SHAPES: "2:12"
 
     steps:
@@ -67,24 +67,24 @@ jobs:
         with:
           python-version: "3.12"
 
-      # El runner es efimero: sin cache, pip reinstala el SDK (~25 s) en cada
-      # ejecucion. Se guarda el SDK ya instalado y se reutiliza mientras no
-      # cambie la version de Python ni la del SDK.
-      - name: SDK de OCI en cache
+      # The runner is ephemeral: without a cache, pip reinstalls the SDK (~25 s)
+      # every run. The already-installed SDK is cached and reused while neither
+      # the Python version nor the SDK version changes.
+      - name: Cache OCI SDK
         id: oci_sdk
         uses: actions/cache@v6
         with:
           path: ~/.oci-sdk-2.193.0-py312
           key: oci-sdk-2.193.0-py312-v1
 
-      - name: Instalar SDK de OCI
+      - name: Install OCI SDK
         if: steps.oci_sdk.outputs.cache-hit != 'true'
         run: pip install --disable-pip-version-check --target "$HOME/.oci-sdk-2.193.0-py312" "oci==2.193.0"
 
-      - name: Activar SDK de OCI
+      - name: Activate OCI SDK
         run: echo "PYTHONPATH=$HOME/.oci-sdk-2.193.0-py312" >> "$GITHUB_ENV"
 
-      - name: Intentos (un AD por intento)
+      - name: Attempts (one AD per attempt)
         id: launch
         env:
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
@@ -98,24 +98,24 @@ jobs:
 
           for i in $(seq 1 "${OCI_ATTEMPTS}"); do
             RN=$((BASE + i))
-            echo "=== intento ${i} / ${OCI_ATTEMPTS} (numero ${RN}) ==="
-            # Out of host capacity no es un fallo: se registra y se sigue.
+            echo "=== attempt ${i} / ${OCI_ATTEMPTS} (run number ${RN}) ==="
+            # Out of host capacity is not a failure: log it and continue.
             GITHUB_RUN_NUMBER="$RN" python scripts/sniper.py 2>&1 | tee "intento_${i}.log" || true
 
             if grep -qE 'ACEPTADA|INSTANCE_EXISTS' "intento_${i}.log"; then
-              echo "Objetivo conseguido, corto el ciclo."
+              echo "Goal achieved, ending the cycle."
               break
             fi
 
             if grep -q 'RATE_LIMITED' "intento_${i}.log"; then
-              echo "429 en el intento ${i}: dejo enfriar OCI ${COOLDOWN_429} s."
+              echo "429 on attempt ${i}: letting OCI cool down for ${COOLDOWN_429}s."
               COOLDOWN="${COOLDOWN_429}"
               break
             fi
 
             if [ "$i" -lt "${OCI_ATTEMPTS}" ] && [ "${OCI_SPACING}" -gt 0 ]; then
               D=$((OCI_SPACING + RANDOM % 15))
-              echo "Espero ${D} s antes del siguiente intento."
+              echo "Waiting ${D}s before the next attempt."
               sleep "$D"
             fi
           done
@@ -125,7 +125,7 @@ jobs:
             echo "created=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Guardar resultado
+      - name: Save result
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -136,31 +136,31 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Avisar de la creación
+      - name: Announce creation
         if: steps.launch.outputs.created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           cat > /tmp/aviso.md <<EOF
-          ### vps-laboratorio creada
+          ### vps-laboratorio created
 
           - OCID: ${{ steps.launch.outputs.instance_id }}
-          - Forma: ${{ steps.launch.outputs.shape }}
-          - IP publica: ${{ steps.launch.outputs.public_ip }}
-          - Ejecucion: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          - Shape: ${{ steps.launch.outputs.shape }}
+          - Public IP: ${{ steps.launch.outputs.public_ip }}
+          - Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
-          El workflow ya se ha desactivado. Continua con HANDOFF.md.
+          The workflow has been disabled. Continue with HANDOFF.md.
           EOF
-          gh issue create --title "vps-laboratorio creada" --body-file /tmp/aviso.md
+          gh issue create --title "vps-laboratorio created" --body-file /tmp/aviso.md
 
-      - name: Desactivar el sniper
+      - name: Disable the sniper
         if: steps.launch.outputs.created == 'true' || steps.launch.outputs.exists == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow disable sniper.yml
 
-      - name: Encadenar siguiente ejecución
+      - name: Chain next run
         if: >-
           always()
           && steps.launch.outputs.created != 'true'
@@ -174,17 +174,17 @@ jobs:
           SLEEP="${COOLDOWN:-${COOLDOWN_OK}}"
           if [ "$TEST_MODE" = "true" ]; then SLEEP=20; fi
           SLEEP=$((SLEEP + RANDOM % 45))
-          echo "Encadenando siguiente ejecucion en ${SLEEP} s"
+          echo "Chaining next run in ${SLEEP}s"
           sleep "$SLEEP"
-          # La API de GitHub puede devolver 500 transitorio: reintentar antes
-          # de dar la cadena por muerta.
+          # The GitHub API can return a transient 500: retry before declaring
+          # the chain dead.
           for n in 1 2 3 4 5; do
             if gh workflow run sniper.yml --ref main -F test=false; then
-              echo "Siguiente ejecucion encadenada (intento ${n})"
+              echo "Next run chained (attempt ${n})"
               exit 0
             fi
-            echo "Dispatch fallo ${n}/5, reintentando en $((n * 30)) s"
+            echo "Dispatch failed ${n}/5, retrying in $((n * 30))s"
             sleep $((n * 30))
           done
-          echo "::error::No se pudo encadenar la siguiente ejecucion tras 5 intentos"
+          echo "::error::Failed to chain the next run after 5 attempts"
           exit 1
